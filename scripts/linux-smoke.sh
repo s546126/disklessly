@@ -5,6 +5,9 @@ set -euo pipefail
 BIN="$(readlink -f "$1")"
 BIN_DIR="$(dirname "$BIN")"
 fail() { echo "smoke: FAIL: $*" >&2; exit 1; }
+# `cmd | grep -q` stops reading at the first match; under pipefail the writer then fails with
+# SIGPIPE / curl error 23 whenever its output is larger than the pipe buffer. Read everything.
+contains() { grep -c "$@" >/dev/null; }
 
 if [ "$(id -u)" = 0 ]; then
   id smoke >/dev/null 2>&1 || useradd -m smoke
@@ -18,8 +21,8 @@ export HOME="$(getent passwd "$(id -un)" | cut -d: -f6)"
 cd "$HOME"
 D() { "$BIN" "$@"; }
 
-D version | grep -q '^disklessly ' || fail "version"
-D help | grep -q 'Linux build' || fail "help is not the Linux text"
+D version | contains '^disklessly ' || fail "version"
+D help | contains 'Linux build' || fail "help is not the Linux text"
 D init >/dev/null || fail "init"
 [ -d "$HOME/.local/share/disklessly/repo" ] || fail "repo not under XDG data dir"
 [ ! -e "$HOME/Applications" ] || fail "init created a stub folder"
@@ -28,10 +31,10 @@ D init >/dev/null || fail "init"
 for cmd in pack launch unpack recommend gc doctor "stub refresh --all"; do
   set +e; out="$(D $cmd 2>&1)"; code=$?; set -e
   [ "$code" = 3 ] || fail "$cmd exited $code"
-  echo "$out" | grep -q 'macOS only' || fail "$cmd message: $out"
+  echo "$out" | contains 'macOS only' || fail "$cmd message: $out"
 done
 out="$(D --json pack x.app || true)"
-echo "$out" | grep -q '"EX_UNSUPPORTED"' || fail "pack --json: $out"
+echo "$out" | contains '"EX_UNSUPPORTED"' || fail "pack --json: $out"
 
 # Sessions: an old session is archived, one held open is skipped, then search and restore.
 proj="$HOME/.claude/projects/demo"
@@ -46,7 +49,7 @@ exec 3>&-
 [ ! -e "$proj/old.jsonl" ] || fail "old session was not archived"
 [ -e "$proj/live.jsonl" ] || fail "an open session was archived"
 grep -q 'live.jsonl' apply.json || fail "open session not reported as skipped"
-D sessions search needle-old | grep -q 'old.jsonl' || fail "search"
+D sessions search needle-old | contains 'old.jsonl' || fail "search"
 D sessions restore old.jsonl >/dev/null || fail "restore"
 grep -q needle-old "$proj/old.jsonl" || fail "restored content"
 
@@ -65,9 +68,9 @@ grep -q needle-secret "$proj/enc.jsonl" || fail "encrypted content"
 # Backends and devices.
 mkdir -p "$HOME/share"
 D backend add smb --host nas --share s --mount "$HOME/share" --id nas >/dev/null 2>&1 || true
-D backend list | grep -q '"id"' || echo "smoke: note: backend add smb without a mounted share was refused (expected without a share)"
+D backend list | contains '"id"' || echo "smoke: note: backend add smb without a mounted share was refused (expected without a share)"
 D devices >/dev/null || fail "devices"
-D license | grep -qi 'free\|licen' || fail "license"
+D license | contains -i 'free\|licen' || fail "license"
 
 # Dashboard: status says linux, app routes answer 501, usage scan finishes.
 # Start the binary itself (not through the D function) so $! is the server's pid; backgrounding
@@ -79,13 +82,13 @@ url="$(sed -E 's/.*"url":"([^"]+)".*/\1/' ui.json)"
 base="${url%%/?token=*}"; token="${url##*token=}"
 get() { curl -fsS -H "Authorization: Bearer $token" "$base$1?token=$token" "${@:2}"; }
 code() { curl -s -o /dev/null -w '%{http_code}' "$base$1?token=$token" "${@:2}"; }
-curl -fsS "$url" | grep -q '<html' || fail "index.html"
-get /api/status | grep -q '"platform":"linux"' || fail "status platform"
+curl -fsS "$url" | contains '<html' || fail "index.html"
+get /api/status | contains '"platform":"linux"' || fail "status platform"
 [ "$(code /api/recommend)" = 501 ] || fail "recommend not refused"
 [ "$(code /api/pack -X POST -H 'Content-Type: application/json' -d '{"app":"x"}')" = 501 ] || fail "pack job not refused"
 get /api/usage/scan -X POST -H 'Content-Type: application/json' -d '{}' >/dev/null || fail "usage scan"
-for _ in $(seq 100); do get /api/usage | grep -q '"state":"ready"' && break; sleep 0.2; done
-get /api/usage | grep -q '"appdata"\|"personal"' || fail "usage tree"
+for _ in $(seq 100); do get /api/usage | contains '"state":"ready"' && break; sleep 0.2; done
+get /api/usage | contains '"appdata"\|"personal"' || fail "usage tree"
 kill $UI; wait $UI 2>/dev/null || true
 
 echo "smoke: OK"
