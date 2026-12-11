@@ -177,6 +177,16 @@ public struct RuntimeConfig: Codable {
         return merged
     }
 
+    /// Fails when a config file exists but cannot be decoded. `resolved` falls back to defaults in
+    /// that case, and a command that saves the config would then write over the user's backends.
+    /// A missing or empty file is fine: it simply has not been written yet.
+    public static func checkReadable(_ path: String) throws {
+        let url = URL(fileURLWithPath: path)
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return }
+        do { _ = try JSONDecoder().decode(RuntimeConfig.self, from: data) }
+        catch { throw DisklesslyError.integrity("config file \(path) could not be read (\(error.localizedDescription)); fix or move it, then try again") }
+    }
+
     public mutating func remember(_ endpoint: BackendEndpoint) {
         backends.removeAll { $0.id == endpoint.id }
         backends.append(endpoint)

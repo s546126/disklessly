@@ -38,6 +38,28 @@ final class SessionsV2CoreTests: XCTestCase {
         XCTAssertThrowsError(try Zstd.decompress(compressed, maxBytes: 64)) { error in
             XCTAssertEqual((error as? DisklesslyError)?.exitCode, 5)
         }
+        let cut = compressed.prefix(compressed.count / 2)
+        XCTAssertThrowsError(try Zstd.decompress(Data(cut), maxBytes: input.count + 10), "a cut-off archive is not a shorter session") { error in
+            XCTAssertEqual((error as? DisklesslyError)?.exitCode, 5)
+        }
+    }
+
+    func testMigrationRerunsAfterAnInterruptedRename() throws {
+        let state = FileManager.default.temporaryDirectory.appendingPathComponent("disklessly-migrate-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: state) }
+        let entry = SessionIndexEntry(id: "s-1", tool: "claude", path: "/tmp/a.jsonl", sha256: String(repeating: "a", count: 64), size: 10, modified: Date(timeIntervalSince1970: 1_700_000_000), archive: "sessions/a.tar.gz", member: "a.jsonl", preview: "hi")
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let json = try encoder.encode(SessionIndex(entries: [entry, entry]))
+        let source = SessionMigration.jsonURL(state.path)
+        try json.write(to: source)
+        let database = try SessionIndexDB(stateDir: state.path)
+        // An earlier run inserted the row and stopped before renaming the JSON file.
+        try database.insert(entries: [SessionEntryRow(id: "s-1", segmentId: nil, legacyArchive: "sessions/a.tar.gz", member: "a.jsonl", deviceId: "d", tool: "claude", path: "/tmp/a.jsonl", sha256: entry.sha256, size: 10, mtimeNs: 0, ino: nil, preview: "hi", archivedAt: "2023-11-14T22:13:20Z", state: "archived")])
+        XCTAssertTrue(try SessionMigration.migrateIfNeeded(stateDir: state.path, deviceId: "d", database: database))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
+        XCTAssertEqual(try database.allEntries().map(\.id), ["s-1"])
     }
 
     func testCryptoRoundTripAADBinding() throws {

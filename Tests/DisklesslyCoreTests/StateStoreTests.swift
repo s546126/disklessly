@@ -124,6 +124,31 @@ final class StateStoreTests: XCTestCase {
         XCTAssertTrue(names.contains { $0.hasPrefix("state.json.corrupt-") })
     }
 
+    func testOutOfRangeNumbersDoNotCrashLoading() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("disklessly-state-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let text = """
+        {
+          "schema": "state/2",
+          "apps": {},
+          "cache": {"img-1": {"bytes": 1e30}},
+          "restored": {
+            "com.example": {
+              "journal": "journals/R-1.json", "txid": "R-1", "phase": "running", "waitReason": "",
+              "dest": "/Applications/A.app", "staging": "/tmp/s", "epoch": 1e300,
+              "owner": {"pid": 99999999999, "start": 20}
+            }
+          }
+        }
+        """
+        try Data(text.utf8).write(to: root.appendingPathComponent("state.json"))
+        let loaded = StateStore(root.path).load()
+        XCTAssertNil(loaded.cache["img-1"]?.bytes)
+        XCTAssertEqual(loaded.restored["com.example"]?.epoch, 0)
+        XCTAssertEqual(loaded.restored["com.example"]?.owner.pid, 0)
+    }
+
     func testDictionaryCompatibilityRoundTrip() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("disklessly-state-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }

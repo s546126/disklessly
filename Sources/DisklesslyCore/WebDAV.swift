@@ -277,6 +277,10 @@ public struct WebDAVBackend: StorageBackend {
         if offset > 0 && response.status == 200 {
             return ResumableBody(data: response.body, restart: true)
         }
+        if offset > 0 && response.status == 416 {
+            // The partial copy is already as long as (or longer than) the object: start over.
+            return ResumableBody(data: try getResumable(path, offset: 0).data, restart: true)
+        }
         try expect(response, ok: offset > 0 ? [206, 200] : [200])
         return ResumableBody(data: response.body, restart: false)
     }
@@ -296,7 +300,14 @@ public struct WebDAVBackend: StorageBackend {
         headers["Content-Length"] = String(try ChunkedIO.byteCount(file))
         let created = try callUpload(method: "PUT", url: tempURL, headers: headers, file: file)
         try expect(created, ok: [200, 201, 204])
-        let moved = try call(method: "MOVE", url: tempURL, headers: ["Destination": finalURL.absoluteString, "Overwrite": "F"], body: nil)
+        // Same rule as LocalFolderBackend: write-once objects never replace what is there, while
+        // mutable files (device records, the catalog) are replaced in place.
+        let exclusive = WriteOnceScope.exclusive
+        let moved = try call(method: "MOVE", url: tempURL, headers: ["Destination": finalURL.absoluteString, "Overwrite": exclusive ? "F" : "T"], body: nil)
+        if exclusive && moved.status == 412 {
+            _ = try? call(method: "DELETE", url: tempURL, headers: [:], body: nil)
+            throw WriteOnceConflict(path: path)
+        }
         if ![201, 204, 200].contains(moved.status) {
             _ = try? call(method: "DELETE", url: tempURL, headers: [:], body: nil)
             throw DisklesslyError.backend("webdav MOVE failed (HTTP \(moved.status))")
@@ -312,6 +323,12 @@ public struct WebDAVBackend: StorageBackend {
         defer { try? FileManager.default.removeItem(at: staging) }
         let response = try callDownload(method: "GET", url: url, headers: headers, to: staging)
         if response.status == 404 { throw DisklesslyError.backend("remote object is missing: \(path)") }
+        if offset > 0 && response.status == 416 {
+            // The partial copy is already as long as (or longer than) the object, so a resume
+            // can never succeed; download it whole and say so.
+            let whole = try download(path, to: destination, offset: 0)
+            return ResumableFile(restart: true, bytesWritten: whole.bytesWritten)
+        }
         let received = (try? ChunkedIO.byteCount(staging)) ?? 0
         if offset > 0 && response.status == 200 {
             try ChunkedIO.replaceFile(destination, with: staging)
