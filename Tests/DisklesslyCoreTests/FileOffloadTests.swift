@@ -207,6 +207,30 @@ final class FileOffloadTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: cold.path), "the cold folder is removed after restore")
     }
 
+    func testBringBackKeepsFilesSavedIntoTheOffloadedFolder() throws {
+        let engine = try engine()
+        try write("Documents/Live/a.txt", bytes: 5_000)
+        let folder = home.appendingPathComponent("Documents/Live")
+        let result = try engine.offloadFile(folder.path)
+        // An app saves into the folder's path while it is offloaded; the write lands in the cold folder.
+        let saved = folder.appendingPathComponent("new.txt")
+        try Data("written while offloaded".utf8).write(to: saved)
+        XCTAssertThrowsError(try engine.fetchFile(result.placeholderPath)) { error in
+            XCTAssertTrue("\(error)".contains("new.txt"), "\(error)")
+        }
+        XCTAssertEqual(try String(contentsOf: saved, encoding: .utf8), "written while offloaded", "nothing saved there is deleted")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: result.placeholderPath), "the placeholder stays")
+        XCTAssertTrue(DisklesslyEngine.isColdLink(folder, stateDir: engine.config.stateDir))
+
+        // Once the new file is moved out, bring back works.
+        let moved = home.appendingPathComponent("Documents/new.txt")
+        try FileManager.default.moveItem(at: saved, to: moved)
+        try engine.fetchFile(result.placeholderPath)
+        XCTAssertFalse(DisklesslyEngine.isColdLink(folder, stateDir: engine.config.stateDir))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("a.txt").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: moved.path))
+    }
+
     func testTrashRefusesLibraryStandardFoldersAndOpenFolders() throws {
         var engine = try engine()
         try write("Library/Application Support/Foo/data.bin", bytes: 10)
@@ -217,6 +241,45 @@ final class FileOffloadTests: XCTestCase {
         engine.fileOpenOverride = { _, _ in true }
         XCTAssertThrowsError(try engine.trashPath(home.appendingPathComponent("Work/Old").path), "an open folder")
         XCTAssertTrue(FileManager.default.fileExists(atPath: home.appendingPathComponent("Work/Old/a.bin").path), "nothing was moved")
+    }
+
+    func testAnUnreadableRegistryIsNotWrittenOver() throws {
+        let stateDir = root.appendingPathComponent("state-registry").path
+        let file = OffloadedFileRegistry.url(stateDir: stateDir)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("[{\"truncated\": ".utf8).write(to: file)
+        XCTAssertThrowsError(try OffloadedFileRegistry.update(stateDir: stateDir) { records in
+            records.append(OffloadedFileRecord(id: "x", placeholderPath: "/x.disklessly", name: "x", kind: .file, size: 1, object: "o", createdAt: Date()))
+        })
+        XCTAssertEqual(try Data(contentsOf: file), Data("[{\"truncated\": ".utf8), "the unreadable list was kept as it was")
+        let names = try FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path)
+        XCTAssertTrue(names.contains { $0.hasPrefix("offloaded.json.corrupt-") }, "\(names)")
+    }
+
+    func testHomeTrashKeepsTheItemAndRecordsWhereItCameFrom() throws {
+        try write("Work/Old Stuff/a.bin", bytes: 100)
+        try write("Work/notes.txt", bytes: 10)
+        let folder = home.appendingPathComponent("Work/Old Stuff")
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let trashed = try Trash.moveToHomeTrash(folder, home: home.path, environment: [:], now: date)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+        XCTAssertEqual(trashed.path, home.appendingPathComponent(".local/share/Trash/files/Old Stuff").path)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: trashed.appendingPathComponent("a.bin").path), "moved, not deleted")
+        let info = try String(contentsOf: home.appendingPathComponent(".local/share/Trash/info/Old Stuff.trashinfo"), encoding: .utf8)
+        XCTAssertTrue(info.hasPrefix("[Trash Info]\nPath="), info)
+        XCTAssertTrue(info.contains("/Work/Old%20Stuff\n"), info)
+        XCTAssertTrue(info.contains("DeletionDate="), info)
+
+        // A second item with a name already in the Trash gets a numbered name.
+        try write("Work/Old Stuff/b.bin", bytes: 100)
+        let second = try Trash.moveToHomeTrash(folder, home: home.path, environment: [:], now: date)
+        XCTAssertEqual(second.lastPathComponent, "Old Stuff 2")
+        let note = try Trash.moveToHomeTrash(home.appendingPathComponent("Work/notes.txt"), home: home.path, environment: [:], now: date)
+        XCTAssertEqual(note.lastPathComponent, "notes.txt")
+        try write("Work/notes.txt", bytes: 10)
+        let again = try Trash.moveToHomeTrash(home.appendingPathComponent("Work/notes.txt"), home: home.path, environment: [:], now: date)
+        XCTAssertEqual(again.lastPathComponent, "notes 2.txt")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: home.appendingPathComponent(".local/share/Trash/info/notes 2.txt.trashinfo").path))
     }
 
     func testScannerTreatsARecentAccessAsUse() throws {

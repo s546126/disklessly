@@ -1003,14 +1003,34 @@ public enum RemoteCleanCommand {
 
     /// Deletes each child of "$P" unless a live process maps/executes something under it; root-owned
     /// trees fall back to `sudo -n`; read-only trees (Go module cache) are made writable first.
+    /// Linux hosts are checked through `/proc`; hosts without it (macOS) through `lsof +D`. A host with
+    /// neither keeps every child, since nothing could show that it is unused.
     static let guardedChildDelete = #"""
 if [ -d "$P" ]; then
   S=""; [ -w "$P" ] || S="sudo -n"
-  busy=$( { sudo -n sh -c 'ls -l /proc/[0-9]*/exe; cat /proc/[0-9]*/maps' || sh -c 'ls -l /proc/[0-9]*/exe; cat /proc/[0-9]*/maps'; } 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if (substr($i, 1, 1) == "/") print $i }' | sort -u )
+  busy=""
+  if [ -d /proc/self ]; then
+    probe=proc
+    busy=$( { sudo -n sh -c 'ls -l /proc/[0-9]*/exe; cat /proc/[0-9]*/maps' || sh -c 'ls -l /proc/[0-9]*/exe; cat /proc/[0-9]*/maps'; } 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if (substr($i, 1, 1) == "/") print $i }' | sort -u )
+  elif command -v lsof >/dev/null 2>&1; then
+    probe=lsof
+  else
+    probe=none
+  fi
   for c in "$P"/* "$P"/.[!.]* "$P"/..?*; do
     [ -e "$c" ] || [ -L "$c" ] || continue
     r=$(readlink -f "$c" 2>/dev/null || printf '%s' "$c")
-    if printf '%s\n' "$busy" | awk -v r="$r" 'index($0, r "/") == 1 || $0 == r { f = 1 } END { exit !f }'; then
+    inuse=0
+    case "$probe" in
+      proc) printf '%s\n' "$busy" | awk -v r="$r" 'index($0, r "/") == 1 || $0 == r { f = 1 } END { exit !f }' && inuse=1 ;;
+      lsof) if [ -d "$r" ]; then
+              { sudo -n lsof +D "$r" || lsof +D "$r"; } >/dev/null 2>&1 && inuse=1
+            else
+              { sudo -n lsof -- "$r" || lsof -- "$r"; } >/dev/null 2>&1 && inuse=1
+            fi ;;
+      *) inuse=1 ;;
+    esac
+    if [ "$inuse" = 1 ]; then
       printf '@@BUSY %s\n' "$c"
       continue
     fi

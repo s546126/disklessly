@@ -137,7 +137,9 @@ final class UIDashboardTests: XCTestCase {
         }
         XCTAssertFalse(recovered.timedOut)
         XCTAssertEqual(recovered.status, "degraded", "a probe slower than slowMs reads as degraded")
-        XCTAssertGreaterThanOrEqual(recovered.latencyMs ?? 0, 300)
+        // The answer came after the 0.3 s timeout. Timers may fire a few ms early and the
+        // latency is truncated to whole ms, so allow some slack (299 was seen on macOS).
+        XCTAssertGreaterThanOrEqual(recovered.latencyMs ?? 0, 250)
     }
 
     func testHungProbeAnswersAtOnceAfterMaxAgeAndRetryStartsANewProbe() throws {
