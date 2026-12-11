@@ -51,6 +51,9 @@ public enum Zstd {
                 }
             }
         }
+        // All input was used but the frame never ended: a cut-off archive must not pass as a
+        // shorter session.
+        guard finished else { throw DisklesslyError.integrity("zstd data is truncated") }
         return output
     }
 }

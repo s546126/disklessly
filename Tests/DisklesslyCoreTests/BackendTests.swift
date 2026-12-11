@@ -160,8 +160,29 @@ final class BackendTests: XCTestCase {
         try backend.put("images/a.dmg", data: bytes)
         XCTAssertEqual(script.calls[1].method, "PUT")
         XCTAssertTrue(script.calls[1].url.contains("/.a.dmg.tmp-"))
-        XCTAssertEqual(script.calls[2].headers["Overwrite"], "F")
+        XCTAssertEqual(script.calls[2].headers["Overwrite"], "T", "a mutable file is replaced in place")
         XCTAssertFalse(script.calls[2].headers.values.contains { $0.contains(secret) })
+
+        script.steps = [
+            ("PUT", HTTPResponse(status: 201)),
+            ("MOVE", HTTPResponse(status: 412)),
+            ("DELETE", HTTPResponse(status: 204)),
+        ]
+        let before = script.calls.count
+        XCTAssertThrowsError(try WriteOnceScope.run { try backend.put("images/a.dmg", data: bytes) }) { error in
+            XCTAssertTrue(error is WriteOnceConflict, "a write-once object that exists is a conflict, not a replace: \(error)")
+        }
+        XCTAssertEqual(script.calls[before + 1].headers["Overwrite"], "F")
+        XCTAssertEqual(script.calls[before + 2].method, "DELETE", "the uploaded temporary copy is removed")
+
+        script.steps = [
+            ("GET", HTTPResponse(status: 416)),
+            ("GET", HTTPResponse(status: 200, body: bytes)),
+        ]
+        let overlong = try backend.getResumable("images/a.dmg", offset: UInt64(bytes.count))
+        XCTAssertTrue(overlong.restart, "a resume past the end starts over instead of failing")
+        XCTAssertEqual(overlong.data, bytes)
+        XCTAssertNil(script.calls.last?.headers["Range"])
 
         script.steps = [("GET", HTTPResponse(status: 206, body: Data("xyz".utf8)))]
         let resumed = try backend.getResumable("images/a.dmg", offset: 23)

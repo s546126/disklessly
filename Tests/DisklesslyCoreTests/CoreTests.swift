@@ -406,6 +406,21 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(untouched.backend, "local")
     }
 
+    func testAnUnreadableConfigFileStopsTheCommand() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("disklessly-badconfig-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("config.json")
+        XCTAssertNoThrow(try RuntimeConfig.checkReadable(path.path), "a missing config is fine")
+        try Data("{\"backend\": ".utf8).write(to: path)
+        XCTAssertThrowsError(try RuntimeConfig.checkReadable(path.path)) { error in
+            guard case DisklesslyError.integrity = error else { return XCTFail("unexpected \(error)") }
+        }
+        let good = RuntimeConfig(repoPath: "/r", cacheDir: "/c", stateDir: root.path, mountRoot: "/m", stubDir: "/s")
+        try JSONEncoder().encode(good).write(to: path)
+        XCTAssertNoThrow(try RuntimeConfig.checkReadable(path.path))
+    }
+
     func testImageNamingUsesImageId() throws {
         let sha = String(repeating: "ab", count: 32)
         let image = ImageManifest.Image(file: "", format: "ULMO", sha256: sha, size: 4, volumeName: "A", appPathInVolume: "A.app")

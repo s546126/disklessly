@@ -104,23 +104,24 @@ public final class SessionIndexDB {
             version = Self.schemaVersion
         }
         if version == 0 {
+            // Tables, the search table and the version are written in one transaction, and the
+            // version is read again under the lock: two processes opening a new index at once, or
+            // a run that stopped half way, must not leave an index that can never be opened.
             try exec("BEGIN IMMEDIATE")
             do {
-                try createTables()
+                if try pragma("user_version") == 0 {
+                    if !tableExists("entries") { try createTables() }
+                    if sqlite3_compileoption_used("ENABLE_FTS5") == 1 {
+                        _ = try? exec("CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(id UNINDEXED, path, preview, digest)")
+                    }
+                    try exec("PRAGMA user_version = \(Self.schemaVersion)")
+                }
                 try exec("COMMIT")
             } catch {
                 _ = try? exec("ROLLBACK")
                 throw error
             }
-            if sqlite3_compileoption_used("ENABLE_FTS5") == 1 {
-                do {
-                    try exec("CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(id UNINDEXED, path, preview, digest)")
-                    fts = true
-                } catch {
-                    fts = false
-                }
-            }
-            try exec("PRAGMA user_version = \(Self.schemaVersion)")
+            fts = sqlite3_compileoption_used("ENABLE_FTS5") == 1 && tableExists("entries_fts")
         } else {
             fts = sqlite3_compileoption_used("ENABLE_FTS5") == 1 && tableExists("entries_fts")
         }
@@ -190,7 +191,7 @@ public final class SessionIndexDB {
         let statement = try prepare("SELECT digest FROM entries WHERE id = ?")
         defer { sqlite3_finalize(statement) }
         bind(statement, 1, id)
-        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+        guard try step(statement) else { return nil }
         guard let raw = sqlite3_column_text(statement, 0) else { return "" }
         return String(cString: raw)
     }
@@ -213,7 +214,7 @@ public final class SessionIndexDB {
         let statement = try prepare(sql)
         defer { sqlite3_finalize(statement) }
         var rows: [SessionEntryRow] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try step(statement) {
             rows.append(read(statement))
         }
         return rows
@@ -223,7 +224,7 @@ public final class SessionIndexDB {
         let statement = try prepare("SELECT id, path FROM segments")
         defer { sqlite3_finalize(statement) }
         var paths: [String: String] = [:]
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try step(statement) {
             guard let id = sqlite3_column_text(statement, 0), let path = sqlite3_column_text(statement, 1) else { continue }
             paths[String(cString: id)] = String(cString: path)
         }
@@ -251,7 +252,7 @@ public final class SessionIndexDB {
         let statement = try prepare("SELECT 1 FROM entries WHERE id = ?")
         defer { sqlite3_finalize(statement) }
         bind(statement, 1, id)
-        return sqlite3_step(statement) == SQLITE_ROW
+        return try step(statement)
     }
 
     public func commit(segment: SessionSegmentRow, entries: [SessionEntryRow]) throws {
@@ -304,7 +305,7 @@ public final class SessionIndexDB {
         let statement = try prepare("SELECT id, path, device_id, tool, created_at, bytes, codec, encrypted, key_id FROM segments")
         defer { sqlite3_finalize(statement) }
         var rows: [String: SessionSegmentRow] = [:]
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try step(statement) {
             func text(_ index: Int32) -> String? {
                 guard let raw = sqlite3_column_text(statement, index) else { return nil }
                 return String(cString: raw)
@@ -435,7 +436,7 @@ public final class SessionIndexDB {
             bind(statement, 2, Int64(limit))
         }
         var ids: [String] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try step(statement) {
             if let text = sqlite3_column_text(statement, 0) {
                 ids.append(String(cString: text))
             }
@@ -467,6 +468,15 @@ public final class SessionIndexDB {
         defer { sqlite3_finalize(statement) }
         guard sqlite3_step(statement) == SQLITE_ROW else { return 0 }
         return sqlite3_column_int64(statement, 0)
+    }
+
+    /// Steps a query: true for a row, false once it is done. Any other result (busy, locked,
+    /// corrupt) throws, so a failed read never looks like a short list.
+    private func step(_ statement: OpaquePointer?) throws -> Bool {
+        let code = sqlite3_step(statement)
+        if code == SQLITE_ROW { return true }
+        if code == SQLITE_DONE { return false }
+        throw DisklesslyError.failure("session index query failed: \(message())")
     }
 
     private func prepare(_ sql: String) throws -> OpaquePointer? {

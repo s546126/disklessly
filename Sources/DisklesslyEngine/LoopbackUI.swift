@@ -75,6 +75,11 @@ public final class LoopbackUIServer {
     /// tried first; when it is taken the server falls back to an ephemeral port
     /// (read `port` afterwards). Without it the port is ephemeral, as before.
     public func start(preferredPort: UInt16? = nil) throws {
+        #if !canImport(Darwin)
+        // Linux has no SO_NOSIGPIPE: a browser that closes its tab mid-response would raise SIGPIPE
+        // on the next write and kill the whole process. Ignore it; the write then fails with EPIPE.
+        signal(SIGPIPE, SIG_IGN)
+        #endif
         var fd: Int32 = -1
         if let preferredPort, preferredPort != 0 {
             fd = try bindLoopback(port: preferredPort, required: false)

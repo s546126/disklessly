@@ -39,6 +39,13 @@ public enum SessionMigration {
                 state: "archived"
             ))
         }
+        // A run that stopped after the insert but before the rename left these rows behind; inserting
+        // them again would fail on the primary key and block every later run.
+        var seen = Set<String>()
+        rows = try rows.filter { row in
+            guard seen.insert(row.id).inserted else { return false }
+            return try !database.hasEntry(id: row.id)
+        }
         if !rows.isEmpty {
             try database.insert(entries: rows)
         }

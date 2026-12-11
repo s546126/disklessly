@@ -158,7 +158,8 @@ catch let error as DisklesslyError {
 }
 var args=invocation.rest; var json=invocation.json
 let env=ProcessInfo.processInfo.environment
-let configPath=env["DISKLESSLY_CONFIG"] ?? invocation.configPath
+// The flag names this run's config, so it wins over the environment.
+let configPath=invocation.configPath ?? env["DISKLESSLY_CONFIG"]
 if let stateDir=invocation.stateDir { setenv("DISKLESSLY_STATE_DIR", stateDir, 1) }
 // `ProcessInfo.environment` can miss a setenv from this process. `--state-dir`
 // is applied as an override, and `<stateDir>/config.json` is loaded unless
@@ -305,6 +306,9 @@ do {
     // before the journal reaches a terminal phase. SIGKILL faults still apply.
     if command == "launch" || command == "hook" || command == "restore" {
         signal(SIGHUP, SIG_IGN)
+    }
+    if !["help", "--help", "-h", "version"].contains(command) {
+        try RuntimeConfig.checkReadable(configPath ?? URL(fileURLWithPath: config.stateDir).appendingPathComponent("config.json").path)
     }
     switch command {
     case "help", "--help", "-h": usage()
@@ -902,6 +906,8 @@ do {
             }
             try service.uninstall(purge: args.contains("--purge"))
             config.backends.removeAll { $0.id == OpenListService.backendId }
+            // A mirror entry for a backend that no longer exists would make every mirror sync fail.
+            config.mirrorBackendIds.removeAll { $0 == OpenListService.backendId }
             engine.config = config
             try engine.saveConfig()
             say(["ok": true], "OpenList removed")
