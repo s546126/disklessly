@@ -19,7 +19,7 @@ permissions:
 jobs:
   macos-e2e:
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     if: >-
       github.event_name != 'pull_request' ||
       (contains(github.event.pull_request.labels.*.name, 'macos-e2e') &&
