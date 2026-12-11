@@ -74,11 +74,13 @@ notarize() {
 notarize "$WORK/Disklessly.zip"
 [[ -n "$PROFILE" ]] && run /usr/bin/xcrun stapler staple "$APP"
 
-rm -rf "$DIST"
 mkdir -p "$DIST"
 
 # CLI tarball, laid out like a Homebrew keg: bin/ and share/disklessly/web.
 TARBASE="disklessly-$VERSION-macos-universal"
+# Replace only this script's own outputs: release-linux.sh may already have put
+# Linux tarballs and their SHA256SUMS lines in the same folder.
+rm -f "$DIST/$TARBASE.tar.gz" "$DIST/Disklessly-$VERSION.dmg"
 STAGE="$WORK/$TARBASE"
 mkdir -p "$STAGE/bin" "$STAGE/share/disklessly"
 cp "$APP/Contents/MacOS/disklessly" "$APP/Contents/MacOS/disklessly-stub" "$STAGE/bin/"
@@ -99,7 +101,12 @@ run "${SIGN_DMG[@]}" "$DMG"
 notarize "$DMG"
 [[ -n "$PROFILE" ]] && run /usr/bin/xcrun stapler staple "$DMG"
 
-(cd "$DIST" && /usr/bin/shasum -a 256 "$TARBASE.tar.gz" "Disklessly-$VERSION.dmg" >SHA256SUMS)
+(
+  cd "$DIST"
+  { grep -v -e " $TARBASE.tar.gz\$" -e " Disklessly-$VERSION.dmg\$" SHA256SUMS 2>/dev/null || true; } >SHA256SUMS.new
+  /usr/bin/shasum -a 256 "$TARBASE.tar.gz" "Disklessly-$VERSION.dmg" >>SHA256SUMS.new
+  mv SHA256SUMS.new SHA256SUMS
+)
 if [[ $DRY -eq 0 ]]; then
   /usr/sbin/spctl --assess --type execute --verbose=2 "$APP" || log "spctl rejected the app (expected before notarization)"
 fi

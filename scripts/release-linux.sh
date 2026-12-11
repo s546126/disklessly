@@ -20,6 +20,8 @@
 # glibc, libsqlite3, libcurl, and libxml2 (FoundationNetworking/FoundationXML), which
 # server and desktop installs ship; slim container images may need them installed.
 set -euo pipefail
+# Docker refuses --cpus above the host's count, so use up to 8.
+cpus() { local n; n="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)"; (( n > 8 )) && n=8; echo "$n"; }
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST="${DISKLESSLY_DIST_DIR:-$ROOT/dist}"
 IMAGE="${DISKLESSLY_LINUX_IMAGE:-swift:6.0-rhel-ubi9}"
@@ -65,7 +67,7 @@ tar -C /out -czf "/out/$NAME.tar.gz" "$NAME"
 rm -rf "$OUT"'
 
 mkdir -p "$DIST"
-"$RUNTIME" run --rm --platform "linux/$ARCH" --memory 8g --cpus 8 \
+"$RUNTIME" run --rm --platform "linux/$ARCH" --memory 8g --cpus "$(cpus)" \
   -v "$WORK:/src" -v "$DIST:/out" -e "NAME=$NAME" "$IMAGE" bash -c "$INNER"
 ( cd "$DIST" && grep -v " $NAME.tar.gz\$" SHA256SUMS 2>/dev/null > SHA256SUMS.new || true
   shasum -a 256 "$NAME.tar.gz" >> SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS )

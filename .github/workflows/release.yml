@@ -58,8 +58,36 @@ jobs:
           path: ${{ runner.temp }}/disklessly-e2e.log
           if-no-files-found: ignore
 
+  # The Homebrew formula has on_linux entries, so each release ships both Linux
+  # tarballs. Same build as scripts/release-linux.sh: swift:6.0-rhel-ubi9, glibc 2.34.
+  linux:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+      - name: Build the Linux CLI tarball
+        env:
+          DISKLESSLY_LINUX_ARCH: ${{ matrix.arch }}
+          DISKLESSLY_DIST_DIR: ${{ runner.temp }}/linux-dist
+        run: bash scripts/release-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/linux-dist/disklessly-*-linux-*.tar.gz
+          if-no-files-found: error
+
   release:
-    needs: test
+    needs: [test, linux]
     runs-on: macos-latest
     timeout-minutes: 60
     environment: release
@@ -77,8 +105,9 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
       - name: Check the tag matches the version
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
           VERSION="$(bash scripts/gen-version.sh --print)"
           [[ "v$VERSION" == "$TAG" ]] || { echo "tag $TAG does not match version $VERSION" >&2; exit 1; }
           grep -q "## \[$VERSION\]" CHANGELOG.md || { echo "CHANGELOG.md has no entry for $VERSION" >&2; exit 1; }
@@ -113,7 +142,25 @@ jobs:
         env:
           DISKLESSLY_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
           DISKLESSLY_KEYCHAIN: ${{ runner.temp }}/disklessly-release.keychain-db
-        run: bash scripts/release-sign.sh
+        # release-sign.sh falls back to a dry run when the identity is empty, which
+        # would draft a release with unsigned, un-notarized artifacts.
+        run: |
+          [[ -n "$DISKLESSLY_SIGN_IDENTITY" ]] || { echo "MACOS_SIGN_IDENTITY is not set in the release environment" >&2; exit 1; }
+          [[ -n "$NOTARY_PROFILE" ]] || { echo "NOTARY_PROFILE is not set" >&2; exit 1; }
+          bash scripts/release-sign.sh
+      - name: Add the Linux tarballs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: linux-*
+          path: dist
+          merge-multiple: true
+      - name: Checksum the Linux tarballs
+        run: |
+          shopt -s nullglob
+          files=(dist/disklessly-*-linux-*.tar.gz)
+          [[ ${#files[@]} -eq 2 ]] || { echo "expected 2 Linux tarballs, found ${#files[@]}" >&2; exit 1; }
+          (cd dist && shasum -a 256 disklessly-*-linux-*.tar.gz >>SHA256SUMS)
+          cat dist/SHA256SUMS
       - name: Fill in Homebrew templates
         run: |
           VERSION="$(bash scripts/gen-version.sh --print)"
@@ -121,19 +168,26 @@ jobs:
           ARM_SHA="$(awk -v f="disklessly-$VERSION-linux-aarch64.tar.gz" '$2==f {print $1}' dist/SHA256SUMS)"
           X64_SHA="$(awk -v f="disklessly-$VERSION-linux-x86_64.tar.gz" '$2==f {print $1}' dist/SHA256SUMS)"
           DMG_SHA="$(awk -v f="Disklessly-$VERSION.dmg" '$2==f {print $1}' dist/SHA256SUMS)"
-          sed -e "s/@VERSION@/$VERSION/" -e "s/@SHA256_MACOS_UNIVERSAL@/$TAR_SHA/" \
-              -e "s/@SHA256_LINUX_AARCH64@/$ARM_SHA/" -e "s/@SHA256_LINUX_X86_64@/$X64_SHA/" \
+          for v in TAR_SHA ARM_SHA X64_SHA DMG_SHA; do
+            [[ -n "${!v}" ]] || { echo "no checksum for $v in dist/SHA256SUMS" >&2; exit 1; }
+          done
+          # Each URL line has @VERSION@ twice, so every substitution is global.
+          sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHA256_MACOS_UNIVERSAL@/$TAR_SHA/g" \
+              -e "s/@SHA256_LINUX_AARCH64@/$ARM_SHA/g" -e "s/@SHA256_LINUX_X86_64@/$X64_SHA/g" \
               packaging/homebrew/disklessly-cli.rb >dist/disklessly-cli.rb
-          sed -e "s/@VERSION@/$VERSION/" -e "s/@SHA256_DMG@/$DMG_SHA/" packaging/homebrew/disklessly.rb >dist/disklessly.rb
+          sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHA256_DMG@/$DMG_SHA/g" packaging/homebrew/disklessly.rb >dist/disklessly.rb
+          if grep -n '@[A-Z0-9_]*@' dist/disklessly-cli.rb dist/disklessly.rb; then
+            echo "unfilled placeholders in the Homebrew files" >&2; exit 1
+          fi
       - name: Draft GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
           VERSION="${TAG#v}"
           awk -v v="$VERSION" '$0 ~ "^## \\[" v "\\]" {on=1; next} on && /^## / {exit} on {print}' CHANGELOG.md >"$RUNNER_TEMP/notes.md"
           gh release create "$TAG" --draft --verify-tag --title "Disklessly $VERSION" --notes-file "$RUNNER_TEMP/notes.md" \
-            dist/disklessly-*-macos-universal.tar.gz dist/Disklessly-*.dmg dist/SHA256SUMS dist/disklessly-cli.rb dist/disklessly.rb
+            dist/disklessly-*-macos-universal.tar.gz dist/disklessly-*-linux-*.tar.gz dist/Disklessly-*.dmg dist/SHA256SUMS dist/disklessly-cli.rb dist/disklessly.rb
       - name: Remove temporary keychain
         if: always()
         run: security delete-keychain "$KEYCHAIN" || true
