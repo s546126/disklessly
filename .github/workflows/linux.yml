@@ -12,8 +12,11 @@ permissions:
 
 # A newer run on the same ref cancels the older one. pull_request.number is
 # empty for workflow_call and workflow_dispatch, so those group by github.ref.
+# The prefix is literal: under workflow_call, github.workflow is the caller's
+# name ("Daily"), and a group matching the caller's own (group names are
+# case-insensitive) makes GitHub cancel this job as a deadlock.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: linux-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:

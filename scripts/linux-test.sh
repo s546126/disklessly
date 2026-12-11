@@ -7,6 +7,8 @@
 #   scripts/linux-test.sh shell      # interactive shell with the repo at /src
 # The build directory lives in a named volume so it does not clash with macOS's .build.
 set -euo pipefail
+# Docker refuses --cpus above the host's count, so use up to 8.
+cpus() { local n; n="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)"; (( n > 8 )) && n=8; echo "$n"; }
 cd "$(dirname "$0")/.."
 
 IMAGE="${DISKLESSLY_LINUX_IMAGE:-swift:6.0}"
@@ -31,6 +33,6 @@ bash scripts/linux-smoke.sh "$(swift build $B --show-bin-path)/disklessly"'
 
 # One build volume per image, so two compilers never share module caches.
 VOLUME="disklessly-linux-build-$(printf '%s' "$IMAGE" | tr -c 'a-zA-Z0-9.' '-')"
-ARGS=(run --rm --memory 8g --cpus 8 -v "$PWD:/src" -v "$VOLUME:/build" -e "MODE=$MODE")
+ARGS=(run --rm --memory 8g --cpus "$(cpus)" -v "$PWD:/src" -v "$VOLUME:/build" -e "MODE=$MODE")
 if [ "$MODE" = shell ]; then exec "$RUNTIME" "${ARGS[@]}" -it "$IMAGE" bash; fi
 exec "$RUNTIME" "${ARGS[@]}" "$IMAGE" bash -c "$INNER"
