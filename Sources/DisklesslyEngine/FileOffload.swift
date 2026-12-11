@@ -185,11 +185,7 @@ extension DisklesslyEngine {
         if isOpen(url.path, folder: isFolder) {
             throw DisklesslyError.busy("\(url.lastPathComponent) is open in another app. Quit it, then delete again.")
         }
-        #if os(macOS)
-        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
-        #else
-        try FileManager.default.removeItem(at: url)
-        #endif
+        try Trash.move(url, home: homeDirectory)
     }
 
     /// Where the cold folders of offloaded folders live; each one is named by its placeholder id.
@@ -207,6 +203,25 @@ extension DisklesslyEngine {
         StubIcon.badgeColdFolder(folder)
         #endif
         try FileManager.default.createSymbolicLink(atPath: source.path, withDestinationPath: folder.path)
+    }
+
+    /// What was saved into a cold folder while its folder was offloaded: everything but our own note.
+    /// The cold folder is writable, so an app can save into the offloaded folder's path and land here.
+    static func coldFolderAdditions(stateDir: String, id: String) -> [String] {
+        let folder = coldRoot(stateDir: stateDir).appendingPathComponent(id)
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        // README.txt is our note and "Icon\r" holds the cloud badge we set on macOS; Finder adds
+        // .DS_Store on its own. None of them is something the user saved.
+        let ours: Set<String> = ["README.txt", "Icon\r", ".DS_Store"]
+        return names.filter { !ours.contains($0) }.sorted()
+    }
+
+    /// Refuses to replace a cold link while its cold folder holds anything new, so nothing saved there is deleted.
+    private func refuseColdFolderAdditions(_ placeholder: FilePlaceholder, target: URL) throws {
+        let added = Self.coldFolderAdditions(stateDir: config.stateDir, id: placeholder.id)
+        guard !added.isEmpty else { return }
+        let shown = added.prefix(5).joined(separator: ", ") + (added.count > 5 ? ", …" : "")
+        throw DisklesslyError.usage("\(added.count) item(s) were saved into \(target.path) while \(placeholder.name) was offloaded (\(shown)); move them out of that folder first, then bring \(placeholder.name) back")
     }
 
     /// Whether `url` is a link left by `leaveColdLink`. The link may dangle.
@@ -236,6 +251,7 @@ extension DisklesslyEngine {
             }
             throw DisklesslyError.usage("\(target.path) already exists; move it away, then bring \(placeholder.name) back")
         }
+        if coldLink { try refuseColdFolderAdditions(placeholder, target: target) }
         progress("download")
         let need = placeholder.storedSize + (placeholder.kind == .folder ? placeholder.size : 0)
         let free = try VolumeSpace.availableBytes(at: parent.path)
@@ -267,7 +283,11 @@ extension DisklesslyEngine {
             if let date = placeholder.modifiedAt { try? FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: ready.path) }
         }
         progress("place")
-        if coldLink { try FileManager.default.removeItem(at: target) }
+        if coldLink {
+            // Checked again: something may have been saved there during the download.
+            try refuseColdFolderAdditions(placeholder, target: target)
+            try FileManager.default.removeItem(at: target)
+        }
         // moveItem refuses to replace, so a file that appeared meanwhile is kept.
         try FileManager.default.moveItem(at: ready, to: target)
         try finishFetch(placeholderURL)
@@ -378,6 +398,77 @@ extension DisklesslyEngine {
         #if os(macOS)
         try? (url as NSURL).setResourceValue([FilePlaceholder.finderTag], forKey: .tagNamesKey)
         #endif
+    }
+}
+
+/// The user's Trash: Finder's on macOS, the freedesktop.org home trash on Linux.
+enum Trash {
+    /// Moves `url` to the Trash, so it can be put back. Never deletes it.
+    static func move(_ url: URL, home: String) throws {
+        #if os(macOS)
+        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        #else
+        _ = try moveToHomeTrash(url, home: home)
+        #endif
+    }
+
+    /// `$XDG_DATA_HOME/Trash`, or `<home>/.local/share/Trash`. XDG_DATA_HOME counts only for the
+    /// process's own home, so a test or `DISKLESSLY_HOME` never writes into the real Trash.
+    static func homeTrash(home: String, environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        if SessionPaths.canonical(home) == SessionPaths.canonical(NSHomeDirectory()),
+           let data = environment["XDG_DATA_HOME"], data.hasPrefix("/") {
+            return URL(fileURLWithPath: data).appendingPathComponent("Trash")
+        }
+        return URL(fileURLWithPath: home).appendingPathComponent(".local/share/Trash")
+    }
+
+    /// The freedesktop.org Trash specification 1.0: reserve `info/<name>.trashinfo` exclusively,
+    /// then rename the item into `files/<name>`. A rename across disks fails rather than copying,
+    /// and the item is left where it was. Returns where the item went.
+    static func moveToHomeTrash(_ url: URL, home: String, environment: [String: String] = ProcessInfo.processInfo.environment, now: Date = Date()) throws -> URL {
+        let trash = homeTrash(home: home, environment: environment)
+        let files = trash.appendingPathComponent("files")
+        let info = trash.appendingPathComponent("info")
+        try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createDirectory(at: info, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "/-._~")
+        let source = url.standardizedFileURL.path
+        let encoded = source.addingPercentEncoding(withAllowedCharacters: allowed) ?? source
+        let record = Data("[Trash Info]\nPath=\(encoded)\nDeletionDate=\(formatter.string(from: now))\n".utf8)
+        let base = url.lastPathComponent
+        let ext = (base as NSString).pathExtension
+        let stem = ext.isEmpty || base.hasPrefix(".") && !base.dropFirst().contains(".") ? base : (base as NSString).deletingPathExtension
+        for attempt in 1...10_000 {
+            let name = attempt == 1 ? base : (stem == base ? "\(base) \(attempt)" : "\(stem) \(attempt).\(ext)")
+            let infoPath = info.appendingPathComponent(name + ".trashinfo").path
+            let destination = files.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: destination.path) { continue }
+            let fd = open(infoPath, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+            if fd < 0 {
+                if errno == EEXIST { continue }
+                throw DisklesslyError.failure("could not write \(infoPath): \(String(cString: strerror(errno)))")
+            }
+            let wrote = record.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+            close(fd)
+            guard wrote == record.count else {
+                unlink(infoPath)
+                throw DisklesslyError.failure("could not write \(infoPath)")
+            }
+            if rename(source, destination.path) != 0 {
+                let code = errno
+                unlink(infoPath)
+                if code == EXDEV {
+                    throw DisklesslyError.usage("\(source) is on another disk than the Trash in \(trash.path); nothing was deleted, so delete it yourself if you want it gone")
+                }
+                throw DisklesslyError.failure("could not move \(source) to the Trash: \(String(cString: strerror(code)))")
+            }
+            return destination
+        }
+        throw DisklesslyError.failure("could not find a free name for \(base) in \(files.path)")
     }
 }
 
@@ -510,12 +601,21 @@ enum FolderArchive {
         let reader = DispatchGroup()
         reader.enter()
         DispatchQueue.global().async { collected.set(errors.fileHandleForReading.readDataToEndOfFile()); reader.leave() }
+        // tar stops reading at the end-of-archive blocks and may exit before the last padding is
+        // written. Writing then must fail with EPIPE rather than kill this process with SIGPIPE.
+        #if canImport(Darwin)
+        _ = fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        #else
+        signal(SIGPIPE, SIG_IGN)
+        #endif
         var failure: Error?
         do { try ZstdStream.decompress(from: input, to: pipe.fileHandleForWriting) } catch { failure = error }
         try? pipe.fileHandleForWriting.close()
         tar.waitUntilExit()
         reader.wait()
-        if let failure { throw failure }
+        // A decode error is always fatal. A write error means tar stopped reading: when it exited
+        // cleanly that was only the padding past the end of the archive, otherwise its own message says why.
+        if let failure, failure is DisklesslyError { throw failure }
         guard tar.terminationStatus == 0 else {
             throw DisklesslyError.integrity("tar could not extract \(archive.lastPathComponent) (exit \(tar.terminationStatus)): \(String(decoding: collected.get(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))")
         }

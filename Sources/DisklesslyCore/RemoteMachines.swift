@@ -1003,14 +1003,28 @@ public enum RemoteCleanCommand {
 
     /// Deletes each child of "$P" unless a live process maps/executes something under it; root-owned
     /// trees fall back to `sudo -n`; read-only trees (Go module cache) are made writable first.
+    /// Linux hosts list running executables and mapped files from `/proc`; hosts without it (macOS)
+    /// list executables with `ps` and open files with `lsof`. Both the path as given and its resolved
+    /// form are matched, since `ps` shows the path a program was started with. A host where nothing
+    /// can be listed keeps every child, since nothing could show that it is unused.
     static let guardedChildDelete = #"""
 if [ -d "$P" ]; then
   S=""; [ -w "$P" ] || S="sudo -n"
-  busy=$( { sudo -n sh -c 'ls -l /proc/[0-9]*/exe; cat /proc/[0-9]*/maps' || sh -c 'ls -l /proc/[0-9]*/exe; cat /proc/[0-9]*/maps'; } 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if (substr($i, 1, 1) == "/") print $i }' | sort -u )
+  if [ -d /proc/self ]; then
+    busy=$( { sudo -n sh -c 'ls -l /proc/[0-9]*/exe; cat /proc/[0-9]*/maps' || sh -c 'ls -l /proc/[0-9]*/exe; cat /proc/[0-9]*/maps'; } 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if (substr($i, 1, 1) == "/") print $i }' | sort -u )
+  else
+    busy=$( { ps -axww -o comm= 2>/dev/null; { sudo -n lsof -Fn || lsof -Fn; } 2>/dev/null | sed -n 's/^n//p'; } | awk 'substr($0, 1, 1) == "/"' | sort -u )
+  fi
   for c in "$P"/* "$P"/.[!.]* "$P"/..?*; do
     [ -e "$c" ] || [ -L "$c" ] || continue
     r=$(readlink -f "$c" 2>/dev/null || printf '%s' "$c")
-    if printf '%s\n' "$busy" | awk -v r="$r" 'index($0, r "/") == 1 || $0 == r { f = 1 } END { exit !f }'; then
+    inuse=0
+    if [ -z "$busy" ]; then
+      inuse=1
+    elif printf '%s\n' "$busy" | awk -v r="$r" -v c="$c" 'index($0, r "/") == 1 || $0 == r || index($0, c "/") == 1 || $0 == c { f = 1 } END { exit !f }'; then
+      inuse=1
+    fi
+    if [ "$inuse" = 1 ]; then
       printf '@@BUSY %s\n' "$c"
       continue
     fi

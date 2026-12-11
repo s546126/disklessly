@@ -72,6 +72,25 @@ public struct AppDataStore {
 
     public func record(_ appId: String) -> AppDataRecord { load()[appId] ?? AppDataRecord() }
 
+    /// Like `load`, but a file that is there and does not decode (damaged, or written by a newer build)
+    /// throws instead of reading as "no records", after keeping a copy. Every write and every launch
+    /// goes through this, so one unreadable file never turns into "all data is local".
+    public func loadChecked() throws -> [String: AppDataRecord] {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return [:] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        do {
+            return try decoder.decode([String: AppDataRecord].self, from: data)
+        } catch {
+            let name = "app-data.json.corrupt-\(Int(Date().timeIntervalSince1970))"
+            let copy = URL(fileURLWithPath: stateDir).appendingPathComponent(name)
+            if !FileManager.default.fileExists(atPath: copy.path) { try? data.write(to: copy) }
+            throw DisklesslyError.integrity("\(url.path) could not be read (\(error.localizedDescription)); a copy was kept at \(name) and nothing was changed")
+        }
+    }
+
+    public func checkedRecord(_ appId: String) throws -> AppDataRecord { try loadChecked()[appId] ?? AppDataRecord() }
+
     /// Load, change and write under an exclusive lock on `app-data.json.lock`, so the watcher of one
     /// app and the dashboard of another never write over each other's changes.
     @discardableResult
@@ -82,7 +101,7 @@ public struct AppDataStore {
         defer { close(fd) }
         guard flock(fd, LOCK_EX) == 0 else { throw DisklesslyError.failure("cannot lock \(url.path)") }
         defer { flock(fd, LOCK_UN) }
-        var all = load()
+        var all = try loadChecked()
         var record = all[appId] ?? AppDataRecord()
         let result = try body(&record)
         record.updatedAt = Date()
@@ -557,7 +576,7 @@ extension DisklesslyEngine {
     func appDataIn(_ manifest: ImageManifest, progress: (String) -> Void = { _ in }) throws {
         let appId = manifest.bundleId
         try appDataRecover(appId)
-        let record = appDataStore.record(appId)
+        let record = try appDataStore.checkedRecord(appId)
         if let conflict = record.conflict { throw DisklesslyError.resolution(appDataConflictText(manifest, conflict)) }
         guard record.state == .offloaded else { return }
         guard let device = LocalDeviceStore.load(stateDir: URL(fileURLWithPath: config.stateDir)) else {

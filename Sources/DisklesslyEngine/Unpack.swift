@@ -57,7 +57,7 @@ extension DisklesslyEngine {
             throw DisklesslyError.resolution(attention.joined(separator: "; "))
         }
         if let directory {
-            if appDataStore.record(manifest.bundleId).state == .offloaded {
+            if try appDataStore.checkedRecord(manifest.bundleId).state == .offloaded {
                 throw DisklesslyError.usage("\(manifest.name)'s data is in the repo; a copy elsewhere would open without it. Run disklessly data disable \(manifest.name) first.")
             }
             try unpackCopy(manifest, directory: directory)

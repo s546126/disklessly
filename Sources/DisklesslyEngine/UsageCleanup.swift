@@ -48,7 +48,12 @@ public enum UsageCleanup {
             }
             if RebuildableCache.all.contains(where: { $0.id == id }) {
                 let done = try BigItems.clean(id, home: home)
+                #if os(macOS)
                 return "Moved \(done.items) item(s) to the Trash"
+                #else
+                // Linux has no Trash for caches; BigItems.clean deletes them, since they are rebuilt.
+                return "Removed \(done.items) item(s)"
+                #endif
             }
             throw DisklesslyError.usage("unknown cleanup: \(id)")
         }

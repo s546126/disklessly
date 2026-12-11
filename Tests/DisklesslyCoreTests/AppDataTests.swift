@@ -50,6 +50,22 @@ final class AppDataTests: XCTestCase {
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: a.appendingPathComponent("prefs.json").path)
     }
 
+    func testAnUnreadableRecordFileIsKeptAndNotWrittenOver() throws {
+        let dir = root.appendingPathComponent("state-unreadable")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let store = AppDataStore(stateDir: dir.path)
+        try store.update("com.example.a") { $0.enabled = true; $0.state = .offloaded }
+        // A newer build wrote a state this one does not know.
+        let file = dir.appendingPathComponent("app-data.json")
+        let text = try String(contentsOf: file, encoding: .utf8).replacingOccurrences(of: "\"offloaded\"", with: "\"future\"")
+        try text.write(to: file, atomically: true, encoding: .utf8)
+
+        XCTAssertThrowsError(try store.update("com.example.b") { $0.enabled = true }, "a write must not drop app A's record")
+        XCTAssertTrue(try String(contentsOf: file, encoding: .utf8).contains("\"future\""), "the file was not written over")
+        XCTAssertThrowsError(try store.checkedRecord("com.example.a"), "a launch must not read app A as local")
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: dir.path).contains { $0.hasPrefix("app-data.json.corrupt-") })
+    }
+
     func testEnableMovesDataOutAndLaunchBringsItBackIntact() throws {
         try writeData()
         let (engine, manifest) = try makeEngine()

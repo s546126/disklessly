@@ -1068,11 +1068,10 @@ extension DisklesslyEngine {
             guard let stat = try backend.stat(repoObject), stat.size == storedBytes else {
                 throw DisklesslyError.integrity("repo object verification failed for \(repoObject)")
             }
-            if let localRoot = backend.localRoot() {
-                let actualSha = try SHA256Digest.hexFile(localRoot.appendingPathComponent(repoObject))
-                guard actualSha == sha256 else {
-                    throw DisklesslyError.integrity("repo digest mismatch for \(repoObject)")
-                }
+            // Read back from any repo, not only a local folder: the remote original is deleted next.
+            let actualSha = try readBackDigest(backend, repoObject, size: storedBytes)
+            guard actualSha == sha256 else {
+                throw DisklesslyError.integrity("repo digest mismatch for \(repoObject)")
             }
         }
 

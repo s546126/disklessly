@@ -193,13 +193,30 @@ public enum OffloadedFileRegistry {
     public static func update(stateDir: String, _ change: (inout [OffloadedFileRecord]) -> Void) throws {
         lock.lock()
         defer { lock.unlock() }
-        var records = load(stateDir: stateDir)
+        let target = url(stateDir: stateDir)
+        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // Another process (the CLI next to the dashboard) may write the same file.
+        var fileLock = FileLock(path: target.path + ".lock")
+        try fileLock.lock()
+        defer { fileLock.unlock() }
+        var records: [OffloadedFileRecord] = []
+        if let data = try? Data(contentsOf: target), !data.isEmpty {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            do {
+                records = try decoder.decode([OffloadedFileRecord].self, from: data)
+            } catch {
+                // Never write a list with one record over a list that could not be read.
+                let name = "offloaded.json.corrupt-\(Int(Date().timeIntervalSince1970))"
+                let copy = target.deletingLastPathComponent().appendingPathComponent(name)
+                if !FileManager.default.fileExists(atPath: copy.path) { try? data.write(to: copy) }
+                throw DisklesslyError.integrity("\(target.path) could not be read (\(error.localizedDescription)); a copy was kept at \(name) and nothing was changed")
+            }
+        }
         change(&records)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
-        let target = url(stateDir: stateDir)
-        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         try encoder.encode(records).write(to: target, options: .atomic)
     }
 }
