@@ -210,7 +210,10 @@ extension DisklesslyEngine {
     static func coldFolderAdditions(stateDir: String, id: String) -> [String] {
         let folder = coldRoot(stateDir: stateDir).appendingPathComponent(id)
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-        return names.filter { $0 != "README.txt" && $0 != ".DS_Store" }.sorted()
+        // README.txt is our note and "Icon\r" holds the cloud badge we set on macOS; Finder adds
+        // .DS_Store on its own. None of them is something the user saved.
+        let ours: Set<String> = ["README.txt", "Icon\r", ".DS_Store"]
+        return names.filter { !ours.contains($0) }.sorted()
     }
 
     /// Refuses to replace a cold link while its cold folder holds anything new, so nothing saved there is deleted.
