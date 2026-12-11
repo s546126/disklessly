@@ -601,12 +601,21 @@ enum FolderArchive {
         let reader = DispatchGroup()
         reader.enter()
         DispatchQueue.global().async { collected.set(errors.fileHandleForReading.readDataToEndOfFile()); reader.leave() }
+        // tar stops reading at the end-of-archive blocks and may exit before the last padding is
+        // written. Writing then must fail with EPIPE rather than kill this process with SIGPIPE.
+        #if canImport(Darwin)
+        _ = fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        #else
+        signal(SIGPIPE, SIG_IGN)
+        #endif
         var failure: Error?
         do { try ZstdStream.decompress(from: input, to: pipe.fileHandleForWriting) } catch { failure = error }
         try? pipe.fileHandleForWriting.close()
         tar.waitUntilExit()
         reader.wait()
-        if let failure { throw failure }
+        // A decode error is always fatal. A write error means tar stopped reading: when it exited
+        // cleanly that was only the padding past the end of the archive, otherwise its own message says why.
+        if let failure, failure is DisklesslyError { throw failure }
         guard tar.terminationStatus == 0 else {
             throw DisklesslyError.integrity("tar could not extract \(archive.lastPathComponent) (exit \(tar.terminationStatus)): \(String(decoding: collected.get(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))")
         }
